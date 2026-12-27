@@ -134,3 +134,19 @@ textarea{min-height:90px}
 [data-theme=dark] .chip{background:var(--acc);color:#171717}[data-theme=dark] #toast{color:#171717;background:var(--acc)}
 [data-theme=dark] .empty,[data-theme=dark] .note{color:var(--ink);opacity:.75}
 [data-theme=dark] .hero .bar i,[data-theme=dark] .strip .bar i{background:#171717}[data-theme=dark] .hero .bar,[data-theme=dark] .strip .bar{background:#f4f0e8}
+
+.top h1{display:inline-block;background:var(--acc);color:#171717;border:3px solid var(--ink);box-shadow:3px 3px 0 var(--ink);padding:2px 10px;font-size:26px;margin-bottom:6px}
+.top p{font-weight:600;margin-top:2px}
+.minis{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:0 0 16px}
+.mb{border:3px solid var(--ink);background:var(--card);box-shadow:3px 3px 0 var(--ink);padding:8px;text-align:left;font:inherit;color:inherit;min-height:44px;cursor:pointer;min-width:0}
+.mb b{display:block;font:900 24px/1.1 system-ui;margin:2px 0 6px}.mb .bar{height:10px;border-width:2px}
+.ds{display:block;width:100%;text-align:left;font:inherit;color:inherit;background:var(--card);cursor:pointer}
+.dsr{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}.dsr b{font:900 44px/1 system-ui}.dsr span{font-weight:700}
+.seg{display:grid;grid-template-columns:1fr 1fr;border:3px solid var(--ink);margin:0 0 14px;background:var(--card)}
+.seg button{min-height:46px;border:0;background:none;font:800 14px system-ui;color:var(--ink);cursor:pointer}
+.seg button+button{border-left:3px solid var(--ink)}.seg button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.guide summary{font:800 16px system-ui;cursor:pointer;min-height:44px;display:flex;align-items:center}
+.guide p{margin:8px 0}
+.rl{list-style:none;padding:0;margin:10px 0}.rl li{display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:2px solid var(--ink);font-size:14px}.rl span{font-weight:600;text-align:right}
+.tip{border-left:6px solid var(--acc);background:var(--card);padding:8px 10px;margin:10px 0;font-size:14px;box-shadow:inset 0 0 0 2px var(--ink)}
+[data-theme=dark] .hero .rl li{border-color:#171717}
