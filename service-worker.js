@@ -1,6 +1,6 @@
 // Caches only the static app shell. IndexedDB (user data) is never touched here.
 // Strategy: NETWORK-FIRST (so updates show up right away), falling back to cache when offline.
-const CACHE = 'levelup-v1.3.0';
+const CACHE = 'levelup-v2.0.0';
 const SHELL = ['./', './index.html', './styles.css', './app.js', './manifest.json', './icon.svg', './icon-192.png', './icon-512.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => Promise.all(SHELL.map(u => c.add(new Request(u, { cache: 'reload' })).catch(() => {})))).then(() => self.skipWaiting()));
