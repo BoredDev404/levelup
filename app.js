@@ -1,7 +1,7 @@
 'use strict';
 /* LEVEL//UP — vanilla JS, IndexedDB, no network. State in S is loaded from the DB;
    every calculation reads S only (single source of truth), every write goes DB-first. */
-const VER = '1.3.0', DBV = 2;
+const VER = '2.0.0', DBV = 3;
 const $ = s => document.querySelector(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -21,7 +21,7 @@ const pctTxt = p => p == null ? '—' : (Math.round(p * 10) / 10) + '%';
 const DAYS = [['Mon', 1], ['Tue', 2], ['Wed', 3], ['Thu', 4], ['Fri', 5], ['Sat', 6], ['Sun', 0]];
 
 /* ---------- IndexedDB helper layer ---------- */
-const STORES = { habits: 'id', completions: 'id', dopamine: 'id', quests: 'id', questProgress: 'id', settings: 'key', notes: 'id' };
+const STORES = { habits: 'id', completions: 'id', dopamine: 'id', settings: 'key', notes: 'id' };
 let db;
 function openDB() {
   return new Promise((res, rej) => {
@@ -34,12 +34,14 @@ function openDB() {
         t.objectStore('completions').createIndex('habitId', 'habitId');
         t.objectStore('completions').createIndex('date', 'date');
         t.objectStore('dopamine').createIndex('date', 'date');
-        t.objectStore('questProgress').createIndex('questId', 'questId');
-        t.objectStore('questProgress').createIndex('date', 'date');
+        
       }
       if (e.oldVersion < 2) { // v2: per-day habit notes store
         if (!d.objectStoreNames.contains('notes')) d.createObjectStore('notes', { keyPath: 'id' });
         const ns = t.objectStore('notes'); if (!ns.indexNames.contains('habitId')) ns.createIndex('habitId', 'habitId');
+      }
+      if (e.oldVersion < 3) { // v3: Quests removed
+        ['quests', 'questProgress'].forEach(n => { if (d.objectStoreNames.contains(n)) d.deleteObjectStore(n); });
       }
     };
     r.onsuccess = () => res(r.result);
@@ -56,11 +58,11 @@ const put = (n, v) => tx(n, t => t.objectStore(n).put(v));
 const del = (n, k) => tx(n, t => t.objectStore(n).delete(k));
 
 /* ---------- State ---------- */
-const S = { habits: [], done: new Set(), skip: new Set(), notes: new Map(), fails: new Set(), quests: [], qp: [], set: {} };
+const S = { habits: [], done: new Set(), skip: new Set(), notes: new Map(), fails: new Set(), set: {} };
 async function loadAll() {
-  const [h, c, d, q, qp, st, nt] = await Promise.all(Object.keys(STORES).map(getAll));
+  const [h, c, d, st, nt] = await Promise.all(Object.keys(STORES).map(getAll));
   S.habits = h; S.done = new Set(c.filter(x => x.kind !== 'skip').map(x => x.id)); S.skip = new Set(c.filter(x => x.kind === 'skip').map(x => x.id)); S.notes = new Map(nt.map(x => [x.id, x.text])); S.fails = new Set(d.map(x => x.id));
-  S.quests = q; S.qp = qp; S.set = {}; st.forEach(x => S.set[x.key] = x.value);
+  S.set = {}; st.forEach(x => S.set[x.key] = x.value);
 }
 // Habit order: h.order is a unique 0..n-1 position; list order = checklist order everywhere.
 async function normOrder() {
@@ -69,7 +71,7 @@ async function normOrder() {
   S.habits = hs; if (ch.length) await tx('habits', t => ch.forEach(h => t.objectStore('habits').put(h)));
 }
 async function moveHabit(id, dir) {
-  const d = ui.sel, list = S.habits.filter(h => fixedOn(h, d) || weeklyOn(h, d));
+  const d = ui.sel, g = (S.habits.find(h => h.id === id) || {}).group || '', list = S.habits.filter(h => (h.group || '') === g && (fixedOn(h, d) || weeklyOn(h, d)));
   const a = list.find(h => h.id === id), b = a && list[list.indexOf(a) + dir]; if (!b) return;
   [a.order, b.order] = [b.order, a.order];
   await tx('habits', t => { t.objectStore('habits').put(a); t.objectStore('habits').put(b); });
@@ -93,8 +95,8 @@ const isDone = (h, d) => S.done.has(h.id + '|' + d);
 const isCollapsed = id => (S.set.collapsed || []).includes(id);
 const isArchived = h => (h.off || []).some(p => !p[1]);
 const weekCount = (h, d) => { const w = weekStart(d); let n = 0; for (let i = 0; i < 7; i++) if (isDone(h, addD(w, i))) n++; return n; };
-function dayStats(d) {
-  const hs = S.habits.filter(h => fixedOn(h, d) && !S.skip.has(h.id + '|' + d)), done = hs.filter(h => isDone(h, d)); // skipped days don't count
+function dayStats(d, g) { // g: optional group filter ('' = general, 'face', 'hair')
+  const hs = S.habits.filter(h => (g == null || (h.group || '') === g) && fixedOn(h, d) && !S.skip.has(h.id + '|' + d)), done = hs.filter(h => isDone(h, d)); // skipped days don't count
   return { hs, total: hs.length, n: done.length, pct: hs.length ? done.length / hs.length * 100 : null };
 }
 function habitStats(h) {
@@ -124,23 +126,6 @@ function dopStats(y, m) {
   return { cur: run, best, succ, fail, num, den, rate: den ? num / den * 100 : null };
 }
 
-/* ---------- Quest rules ---------- */
-const qEntries = q => S.qp.filter(e => e.questId === q.id);
-function qProg(q) {
-  const es = qEntries(q), t = today();
-  if (q.type === 'milestones') {
-    const has = m => es.some(e => e.type === 'milestone' && e.ref === m.id);
-    const done = q.milestones.filter(has).length, next = q.milestones.find(m => !has(m));
-    const vals = es.filter(e => e.type === 'milestone' && e.value != null).map(e => e.value);
-    const meas = vals.length ? Math.max(...vals) : null;
-    return { pct: q.milestones.length ? done / q.milestones.length * 100 : 0, next: next && next.label,
-      label: `${done}/${q.milestones.length} milestones` + (q.targetValue ? ` · best ${meas == null ? '—' : meas}/${q.targetValue} ${q.unit || ''}` : '') };
-  }
-  const ses = es.filter(e => e.type === 'session'), wk = ses.filter(e => e.date >= weekStart(t)).length;
-  return { pct: Math.min(100, ses.length / q.totalTarget * 100), wk, n: ses.length,
-    label: `${ses.length}/${q.totalTarget} sessions · week ${wk}/${q.perWeek}` };
-}
-
 /* ---------- UI state & helpers ---------- */
 const nowD = new Date();
 const mo0 = () => ({ y: nowD.getFullYear(), m: nowD.getMonth() });
@@ -161,20 +146,22 @@ function cal(y, m, cellFn, act, x = '') {
 const bar = p => `<div class="bar" role="progressbar" aria-valuenow="${Math.round(p)}" aria-valuemin="0" aria-valuemax="100"><i style="width:${p}%"></i></div>`;
 
 /* ---------- Views ---------- */
-function checklist(d, tools) {
-  const fut = d > today(), st = dayStats(d), vis = S.habits.filter(h => fixedOn(h, d) || weeklyOn(h, d));
+function checklist(d, tools, g, openOnly) { // tools: true = reorder arrows; 'bare' = grid only; otherwise grid + summary. openOnly: only unticked, max 6
+  const fut = d > today(), st = dayStats(d, g);
+  let vis = S.habits.filter(h => (g == null || (h.group || '') === g) && (fixedOn(h, d) || weeklyOn(h, d)));
+  if (openOnly) vis = vis.filter(h => !S.done.has(h.id + '|' + d)).slice(0, 6);
   const pin = (h, i) => {
     const id = h.id + '|' + d, sk = S.skip.has(id), on = S.done.has(id), nm = esc(h.name), note = S.notes.get(id);
     const sub = sk ? 'Skipped · rest day' : weeklyOn(h, d) ? `${weekCount(h, d)}/${schedAt(h, d).n} this week` : (c => c >= 2 ? c + 'd streak' : '')(habitStats(h).cur);
     return `<div class="pin${on ? ' on' : ''}${sk ? ' skip' : ''}"><button class="pk" data-act="tog" data-h="${h.id}" data-d="${d}" aria-pressed="${on}" aria-label="${nm}: ${on ? 'done' : sk ? 'skipped' : 'not done'}" ${fut ? 'disabled' : ''}><span class="ck" aria-hidden="true">${on ? '✓' : sk ? 'S' : ''}</span><b>${nm}</b>${sub ? `<small>${sub}</small>` : ''}${note ? `<small class="nt">“${esc(note)}”</small>` : ''}</button>
-<div class="pt">${tools ? `<button data-act="hmove" data-h="${h.id}" data-dir="-1" aria-label="Move ${nm} earlier" ${i === 0 ? 'disabled' : ''}>‹</button><button data-act="hmove" data-h="${h.id}" data-dir="1" aria-label="Move ${nm} later" ${i === vis.length - 1 ? 'disabled' : ''}>›</button>` : ''}<button data-act="dhopen" data-h="${h.id}" data-d="${d}" aria-label="Skip, note or details for ${nm}">⋯</button></div></div>`;
+<div class="pt">${tools === true ? `<button data-act="hmove" data-h="${h.id}" data-dir="-1" aria-label="Move ${nm} earlier" ${i === 0 ? 'disabled' : ''}>‹</button><button data-act="hmove" data-h="${h.id}" data-dir="1" aria-label="Move ${nm} later" ${i === vis.length - 1 ? 'disabled' : ''}>›</button>` : ''}<button data-act="dhopen" data-h="${h.id}" data-d="${d}" aria-label="Skip, note or details for ${nm}">⋯</button></div></div>`;
   };
-  const grid = vis.length ? `<div class="pins">${vis.map((h, i) => pin(h, i)).join('')}</div>` : '<p class="empty">No habits scheduled for this day.</p>';
-  return tools ? grid : `<div class="sum"><b>${pctTxt(st.pct)}</b>${st.n}/${st.total} completed · ${st.total - st.n} remaining${fut ? ' · future date' : ''}</div>` + grid;
+  const grid = vis.length ? `<div class="pins">${vis.map((h, i) => pin(h, i)).join('')}</div>` : (openOnly ? '<p class="empty">Everything scheduled for today is ticked off.</p>' : '<p class="empty">Nothing scheduled for this day.</p>');
+  return (tools === true || tools === 'bare') ? grid : `<div class="sum"><b>${pctTxt(st.pct)}</b>${st.n}/${st.total} completed · ${st.total - st.n} remaining${fut ? ' · future date' : ''}</div>` + grid;
 }
 function vDash() {
-  const t = today(), st = dayStats(t), d = dopStats(), aq = S.quests.filter(q => q.status === 'active');
-  const avg = aq.length ? aq.reduce((a, q) => a + qProg(q).pct, 0) / aq.length : null, { y, m } = ui.mo.dash;
+  const t = today(), st = dayStats(t), d = dopStats(), { y, m } = ui.mo.dash;
+  const mini = (g, l, tab) => { const s = dayStats(t, g); return `<button class="mb" data-act="tab" data-t="${tab}" aria-label="${l}: ${s.n} of ${s.total} done. Open ${l}"><span class="lbl">${l}</span><b>${s.total ? s.n + '/' + s.total : '—'}</b>${bar(s.pct || 0)}</button>`; };
   const dashCell = s => {
     if (s > t) return { cls: 'fut', txt: '', aria: 'future' };
     const x = dayStats(s); if (x.pct == null) return { cls: 'fut', txt: '—', aria: 'no habits' };
@@ -182,13 +169,15 @@ function vDash() {
     return { cls, txt: Math.round(x.pct) + '%', aria: `${x.n} of ${x.total} done` };
   };
   return `<header class="top"><div><h1>LEVEL//UP</h1><p>${fmtLong(t)}</p></div><div class="btns tight"><button class="btn sm alt" data-act="stats">Stats</button><button class="btn sm alt" data-act="settings">Settings</button></div></header>
-<section class="card hero"><span class="lbl">Today's habits</span><div class="big">${pctTxt(st.pct)}</div>${bar(st.pct || 0)}
-<p>${st.total ? `${st.n} done · ${st.total - st.n} remaining` : 'No habits scheduled today. Add one in Habits.'}</p></section>
-<div class="grid2"><div class="card"><span class="lbl">Dopamine streak</span><div class="big m">${d.cur}d</div><p>best ${d.best}d</p></div>
-<div class="card"><span class="lbl">Active quests</span><div class="big m">${aq.length}</div><p>${avg == null ? 'none yet' : Math.round(avg) + '% avg progress'}</p></div></div>
-${rvCard(t)}<section class="card"><h2>Habit calendar</h2>${mnav('dash')}${cal(y, m, dashCell, 'dday')}<p class="legend">Lime = all done · Yellow = partial/today · Red = missed (0 done) · Grey = future or none. Tap a day to view or fix it.</p></section>
-<section class="card"><h2>Active quests</h2>${aq.length ? aq.map(q => qCard(q, true)).join('') : '<p class="empty">No active quests. Start one in Quests.</p>'}</section>`;
+<section class="card hero"><span class="lbl">Today overall</span><div class="big">${pctTxt(st.pct)}</div>${bar(st.pct || 0)}<p>${st.total ? `${st.n} done · ${st.total - st.n} to go` : 'Nothing scheduled today'}</p></section>
+<div class="minis">${mini('', 'Habits', 'hab')}${mini('face', 'Face', 'face')}${mini('hair', 'Hair', 'hair')}</div>
+<button class="card ds" data-act="tab" data-t="dop"><span class="lbl">Dopamine streak</span><div class="dsr"><b>${d.cur}d</b><span>best ${d.best}d · ${s_(d)}</span></div></button>
+<div class="sech"><h2>Up next</h2></div>
+${S.habits.length ? checklist(t, 'bare', null, true) : '<p class="empty">Nothing here yet. Add habits in Habits, or install the Face and Hair routines.</p>'}
+${rvCard(t)}
+<section class="card"><h2>Calendar</h2>${mnav('dash')}${cal(y, m, dashCell, 'dday')}<p class="legend">Lime = all done · Yellow = partial or today · Red = missed · Grey = future or none. Tap a day to view or fix it.</p></section>`;
 }
+const s_ = d => d.den !== undefined && d.fail ? d.fail + ' slip' + (d.fail > 1 ? 's' : '') + ' total' : 'no slips logged';
 function vDop() {
   const { y, m } = ui.mo.dop, s = dopStats(y, m), t = today(), st = dopStart();
   const c = d => d > t ? { cls: 'fut', txt: '', aria: 'future' } : d < st ? { cls: 'off', txt: '', aria: 'before tracking' } : dopFail(d) ? { cls: 'bad', txt: '✗', aria: 'unsuccessful' } : { cls: 'ok', txt: '✓', aria: 'successful' };
@@ -208,49 +197,52 @@ const hCell = h => d => {
   if (fixedOn(h, d)) return d === t ? { cls: 'part', txt: '', aria: 'today, not done' } : { cls: 'bad', txt: '✗', aria: 'missed' };
   return { cls: 'off', txt: '·', aria: 'not scheduled' };
 };
+const GROUPS = { face: 'Face', hair: 'Hair' };
+const BLURB = { face: 'Skin, posture, grooming — a leaner, sharper look', hair: 'Scalp, wash rhythm and upkeep' };
+const seg = (items, cur, act) => `<div class="seg" role="group">${items.map(([v, l]) => `<button data-act="${act}" data-v="${v}" aria-pressed="${cur === v}">${l}</button>`).join('')}</div>`;
+const dayHead = (d, st) => `<div class="mnav"><button data-act="dprev" aria-label="Previous day">‹</button><strong>${d === today() ? 'Today · ' : ''}${fmtShort(d)}</strong><button data-act="dnext" aria-label="Next day">›</button><button data-act="dtoday">Today</button></div>
+<section class="strip"><div class="sp"><b>${pctTxt(st.pct)}</b><span>${st.total ? `${st.n}/${st.total} done` : 'nothing scheduled'}</span></div>${bar(st.pct || 0)}</section>`;
+const archList = hs => hs.length ? '<div class="sech"><h2>Archived</h2></div>' + hs.map(h => `<div class="arow"><b>${esc(h.name)}</b><button class="btn sm alt" data-act="hopen" data-h="${h.id}">History</button></div>`).join('') : '';
+const habSeg = () => seg([['today', 'Today'], ['cal', 'Calendars']], ui.hview || 'today', 'hview');
 function vHab() {
-  const d = ui.sel, t = today(), st = dayStats(d), arc = S.habits.filter(isArchived);
-  return `<header class="top"><div><h1>Habits</h1></div><button class="btn sm" data-act="newhab">+ New habit</button></header>
-<div class="mnav"><button data-act="dprev" aria-label="Previous day">‹</button><strong>${d === t ? 'Today · ' : ''}${fmtShort(d)}</strong><button data-act="dnext" aria-label="Next day">›</button><button data-act="dtoday">Today</button></div>
-<section class="strip"><div class="sp"><b>${pctTxt(st.pct)}</b><span>${st.total ? `${st.n}/${st.total} done` : 'nothing scheduled'}</span></div>${bar(st.pct || 0)}</section>
-<section class="checks">${S.habits.length ? checklist(d, true) : '<p class="empty">No habits yet. Tap “+ New habit” to start.</p>'}</section>
-${S.habits.length ? '<p class="note">Tap a block to tick it · ‹ › reorder · ⋯ skip, note, details</p>' : ''}
-${arc.length ? '<div class="sech"><h2>Archived</h2></div>' + arc.map(h => `<div class="arow"><b>${esc(h.name)}</b><button class="btn sm alt" data-act="hopen" data-h="${h.id}">History</button></div>`).join('') : ''}`;
+  if (ui.hview === 'cal') return vCals();
+  const d = ui.sel, hs = S.habits.filter(h => !h.group);
+  return `<header class="top"><div><h1>Habits</h1></div><button class="btn sm" data-act="newhab" data-g="">+ New habit</button></header>${habSeg()}
+${hs.length ? dayHead(d, dayStats(d, '')) + `<section class="checks">${checklist(d, true, '')}</section><p class="note">Tap a block to tick it · ‹ › reorder · ⋯ skip, note, details</p>` : '<section class="card"><h2>Start here</h2><p>Add your own habits with “+ New habit”, or use the ready-made Face and Hair routines.</p></section>'}
+${archList(hs.filter(isArchived))}`;
+}
+function vGroup(g) {
+  const d = ui.sel, title = GROUPS[g], hs = S.habits.filter(h => h.group === g), missing = ROUTINES[g].filter(r => !S.habits.some(h => h.tpl === r.k));
+  const sched = r => schedText({ mode: r.m, days: r.d || [], n: 0 });
+  return `<header class="top"><div><h1>${title}</h1><p>${BLURB[g]}</p></div><button class="btn sm" data-act="newhab" data-g="${g}">+ Habit</button></header>
+${hs.length ? dayHead(d, dayStats(d, g)) + `<section class="checks">${checklist(d, true, g)}</section><p class="note">Tap to tick · ⋯ shows how-to, skip and notes</p>`
+  : `<section class="card hero"><h2>Your ${title.toLowerCase()} routine is ready</h2><p>${ROUTINES[g].length} simple habits, some daily and some every few days. Tap once to add them all — you can edit, reorder or delete any of them.</p><ul class="rl">${ROUTINES[g].map(r => `<li><b>${esc(r.name)}</b><span>${sched(r)}</span></li>`).join('')}</ul><button class="btn alt wide" data-act="routine" data-g="${g}">Add the ${title.toLowerCase()} routine</button></section>`}
+${hs.length && missing.length ? `<button class="btn alt wide" data-act="routine" data-g="${g}">Add missing starter habits (${missing.length})</button>` : ''}
+<details class="card guide"><summary>How this routine works</summary>${GUIDE[g]}</details>
+${archList(hs.filter(isArchived))}`;
 }
 function vCals() {
-  const act = S.habits.filter(h => !isArchived(h)), { y, m } = ui.mo.hd;
+  const { y, m } = ui.mo.hd, secs = [['', 'Habits'], ['face', 'Face'], ['hair', 'Hair']];
   const card = h => {
     const col = isCollapsed(h.id), s = habitStats(h), nm = esc(h.name);
     return `<article class="ccard"><div class="chd"><button class="ctog" data-act="hcol" data-h="${h.id}" aria-expanded="${!col}"><i>${col ? '▸' : '▾'}</i><b>${nm}</b></button><span class="chip">${s.sched ? s.cur + 'd · ' + pctTxt(s.rate) : s.all + ' done'}</span><button class="ib s" data-act="hopen" data-h="${h.id}" aria-label="Details for ${nm}">⋯</button></div>${col ? '' : `<div class="mini">${cal(y, m, hCell(h), 'hday', `data-h="${h.id}"`)}</div>`}</article>`;
   };
-  return `<header class="top"><div><h1>Calendars</h1><p>Tap a day to correct it</p></div></header>
-${act.length ? `${mnav('hd')}
-<div class="btns tight" style="margin:0 0 12px"><button class="btn sm alt" data-act="hall" data-v="0">Expand all</button><button class="btn sm alt" data-act="hall" data-v="1">Collapse all</button></div>
-${act.map(card).join('')}` : '<p class="empty">No habits yet. Add one in the Habits tab.</p>'}`;
-}
-const qCard = (q, mini) => {
-  const p = qProg(q), quick = q.type === 'milestones' ? (p.next ? `<button class="btn sm" data-act="qnext" data-q="${q.id}">✓ Complete: ${esc(p.next)}</button>` : '') : `<button class="btn sm" data-act="qsess" data-q="${q.id}">+ Session today</button>`;
-  return `<article class="card q ${q.status}"><div class="qh"><button class="lnk" data-act="qopen" data-q="${q.id}"><b>${esc(q.name)}</b></button><span class="tag">${q.status}</span></div>${bar(p.pct)}
-<div class="qm"><b>${Math.round(p.pct)}%</b><span>${esc(p.label)}</span></div>${p.next ? `<p>Next: ${esc(p.next)}</p>` : ''}${!mini && q.status === 'active' ? `<div class="btns">${quick}</div>` : ''}</article>`;
-};
-function vQuest() {
-  const g = s => S.quests.filter(q => q.status === s);
-  return `<header class="top"><div><h1>Side Quests</h1></div></header><button class="btn wide" data-act="qnew">+ New quest</button>
-${S.quests.length ? '' : '<p class="empty">No quests yet. Try “20 push-ups” (milestones) or “Handstand practice” (sessions).</p>'}
-${['active', 'paused', 'completed', 'archived'].map(s => g(s).length ? `<h2>${s[0].toUpperCase() + s.slice(1)}</h2>` + g(s).map(q => qCard(q)).join('') : '').join('')}`;
+  const body = secs.map(([g, l]) => { const hs = S.habits.filter(h => (h.group || '') === g && !isArchived(h)); return hs.length ? `<div class="sech"><h2>${l}</h2></div>` + hs.map(card).join('') : ''; }).join('');
+  return `<header class="top"><div><h1>Habits</h1></div><button class="btn sm" data-act="newhab" data-g="">+ New habit</button></header>${habSeg()}
+${body ? `${mnav('hd')}<div class="btns tight" style="margin:0 0 6px"><button class="btn sm alt" data-act="hall" data-v="0">Expand all</button><button class="btn sm alt" data-act="hall" data-v="1">Collapse all</button></div>${body}` : '<p class="empty">No habits yet.</p>'}`;
 }
 function vHD() {
   const h = S.habits.find(x => x.id === ui.hab); if (!h) return '';
   const s = habitStats(h), { y, m } = ui.mo.hd, t = today();
   const c = hCell(h);
-  return `<h2>${esc(h.name)}</h2><p>${esc(schedText(schedAt(h, t)))}${isArchived(h) ? ' · ARCHIVED' : ''}<br>Since ${fmtShort(h.start)}${h.desc ? '<br>' + esc(h.desc) : ''}</p>
+  return `<h2>${esc(h.name)}</h2><p>${esc(schedText(schedAt(h, t)))}${isArchived(h) ? ' · ARCHIVED' : ''}<br>Since ${fmtShort(h.start)}${h.desc ? '<br>' + esc(h.desc) : ''}</p>${h.tip ? `<p class="tip">${esc(h.tip)}</p>` : ''}
 <div class="grid3"><div class="stat"><b>${s.cur}</b><span>streak</span></div><div class="stat"><b>${s.best}</b><span>best</span></div><div class="stat"><b>${s.sched ? pctTxt(s.rate) : '—'}</b><span>${s.done}/${s.sched} scheduled</span></div></div>
 <p class="note">Total completions: ${s.all} · streak freeze: ${(S.set.freeze || 'week') === 'off' ? 'off' : '1 save per ' + (S.set.freeze || 'week')} (used ${s.frozen}×)</p>${mnav('hd')}${cal(y, m, c, 'hday')}<p class="legend">✓ done · ✗ missed · S skipped · · not scheduled. Tap a day for status and notes.</p>
 ${notesList(h)}<div class="btns"><button class="btn alt" data-act="edithab" data-h="${h.id}">Edit</button><button class="btn alt" data-act="harch" data-h="${h.id}">${isArchived(h) ? 'Restore' : 'Archive'}</button><button class="btn red" data-act="hdel" data-h="${h.id}">Delete</button></div>`;
 }
-function habitForm(h) {
+function habitForm(h, g) {
   const s = h ? schedAt(h, today()) : { mode: 'daily', days: [], n: 3 };
-  return `<h2>${h ? 'Edit habit' : 'New habit'}</h2><form data-form="habit"><input type="hidden" name="id" value="${h ? h.id : ''}">
+  return `<h2>${h ? 'Edit habit' : 'New habit'}</h2><form data-form="habit"><input type="hidden" name="id" value="${h ? h.id : ''}"><input type="hidden" name="group" value="${esc(h ? h.group || '' : g || '')}">
 <label class="f" for="hn">Name</label><input id="hn" name="name" required maxlength="60" value="${esc(h && h.name)}">
 <label class="f" for="hdsc">Description (optional)</label><input id="hdsc" name="desc" maxlength="120" value="${esc(h && h.desc)}">
 <label class="f" for="hc">Category (optional)</label><input id="hc" name="cat" maxlength="30" value="${esc(h && h.cat)}">
@@ -261,42 +253,6 @@ ${h ? '' : `<label class="f" for="hs">Start date</label><input id="hs" type="dat
 ${h ? '<p class="note">Schedule changes apply from today. Past days keep their original schedule.</p>' : ''}
 <div class="btns"><button class="btn" type="submit">Save habit</button></div></form>`;
 }
-function questForm(q) {
-  const ty = q ? q.type : 'milestones';
-  return `<h2>${q ? 'Edit quest' : 'New quest'}</h2><form data-form="quest"><input type="hidden" name="id" value="${q ? q.id : ''}">
-<label class="f" for="qn">Name</label><input id="qn" name="name" required maxlength="80" value="${esc(q && q.name)}">
-<label class="f" for="qd">Description (optional)</label><input id="qd" name="desc" maxlength="200" value="${esc(q && q.desc)}">
-<label class="f" for="qc">Category (optional)</label><input id="qc" name="cat" maxlength="30" value="${esc(q && q.cat)}">
-<label class="f" for="qs">Start date</label><input id="qs" type="date" name="start" required value="${q ? q.start : today()}">
-<label class="f" for="qt">Target date (optional)</label><input id="qt" type="date" name="target" value="${esc(q && q.target)}">
-<label class="f" for="qty">Quest type</label><select id="qty" name="type"><option value="milestones"${ty === 'milestones' ? ' selected' : ''}>Milestones</option><option value="sessions"${ty === 'sessions' ? ' selected' : ''}>Repeated sessions</option></select>
-<h3>Milestones type</h3><label class="f" for="qm">Milestones (one per line)</label><textarea id="qm" name="ms">${esc(q && q.milestones ? q.milestones.map(m => m.label).join('\n') : '')}</textarea>
-<label class="f" for="qu">Measured unit (optional, e.g. push-ups)</label><input id="qu" name="unit" maxlength="20" value="${esc(q && q.unit)}">
-<label class="f" for="qv">Target value (optional)</label><input id="qv" type="number" name="tv" min="0" step="any" value="${q && q.targetValue ? q.targetValue : ''}">
-<h3>Sessions type</h3><label class="f" for="qw">Sessions per week</label><input id="qw" type="number" name="pw" min="1" max="21" value="${q && q.perWeek ? q.perWeek : 3}">
-<label class="f" for="qtt">Total sessions goal</label><input id="qtt" type="number" name="tt" min="1" max="1000" value="${q && q.totalTarget ? q.totalTarget : 36}">
-<label class="f" for="qh">Link to habit (sessions type: ticking it logs a session)</label><select id="qh" name="hid"><option value="">None</option>${S.habits.filter(h => !isArchived(h)).map(h => `<option value="${h.id}"${q && q.habitId === h.id ? ' selected' : ''}>${esc(h.name)}</option>`).join('')}</select>
-<div class="btns"><button class="btn" type="submit">Save quest</button></div></form>`;
-}
-function vQD() {
-  const q = S.quests.find(x => x.id === ui.quest); if (!q) return '';
-  const p = qProg(q), es = qEntries(q), t = today();
-  let body = '';
-  if (q.type === 'milestones') {
-    body = q.milestones.map(m => { const e = es.find(x => x.type === 'milestone' && x.ref === m.id);
-      return `<div class="row"><input type="checkbox" data-act="mstone" data-q="${q.id}" data-m="${m.id}" aria-label="${esc(m.label)}" ${e ? 'checked' : ''}><span>${esc(m.label)}${e ? ` <small>${e.date}</small>` : ''}</span><input class="mv" id="mv-${m.id}" type="number" step="any" placeholder="${esc(q.unit || 'value')}" aria-label="Measured value for ${esc(m.label)}" value="${e && e.value != null ? e.value : ''}" data-act="mval" data-q="${q.id}" data-m="${m.id}"></div>`; }).join('');
-  } else {
-    body = `<p><b>This week:</b> ${p.wk}/${q.perWeek} sessions</p><div class="btns"><button class="btn" data-act="qsess" data-q="${q.id}">+ Session today</button><button class="btn alt" data-act="qundo" data-q="${q.id}">Undo last</button></div>`;
-  }
-  const st = q.status;
-  return `<h2>${esc(q.name)}</h2><p>${esc(q.desc || '')}${q.cat ? ' · ' + esc(q.cat) : ''}<br>Since ${fmtShort(q.start)}${q.target ? ' · target ' + fmtShort(q.target) : ''} · ${st}</p>
-${bar(p.pct)}<div class="qm"><b>${Math.round(p.pct)}%</b><span>${esc(p.label)}</span></div>${body}
-<div class="btns"><button class="btn alt" data-act="qedit" data-q="${q.id}">Edit</button>
-${st === 'active' ? `<button class="btn alt" data-act="qstat" data-q="${q.id}" data-s="paused">Pause</button><button class="btn" data-act="qstat" data-q="${q.id}" data-s="completed">Complete</button>` : `<button class="btn" data-act="qstat" data-q="${q.id}" data-s="active">Reactivate</button>`}
-${st !== 'archived' ? `<button class="btn alt" data-act="qstat" data-q="${q.id}" data-s="archived">Archive</button>` : ''}
-<button class="btn red" data-act="qdel" data-q="${q.id}">Delete</button></div>`;
-}
-
 /* ---------- Extras: celebration, weekly review, stats, day sheet, preferences ---------- */
 let flashT;
 function perfectRun() { // consecutive days at 100% (days with nothing scheduled are ignored)
@@ -348,7 +304,7 @@ function vDH() { // one habit on one day: status, skip, note
   const { h: hid, d, from } = ui.dh, h = S.habits.find(x => x.id === hid); if (!h) return '';
   const id = hid + '|' + d, st = S.done.has(id) ? 'done' : S.skip.has(id) ? 'skip' : 'none', can = d <= today() && activeOn(h, d);
   const b = (v, l) => `<button class="btn ${st === v ? '' : 'alt'}" data-act="dhset" data-v="${v}" aria-pressed="${st === v}" ${can ? '' : 'disabled'}>${l}</button>`;
-  return `${from ? '<button class="btn sm alt" data-act="dhback">‹ Back</button>' : ''}<h2>${esc(h.name)}</h2><p>${fmtLong(d)}</p>
+  return `${from ? '<button class="btn sm alt" data-act="dhback">‹ Back</button>' : ''}<h2>${esc(h.name)}</h2><p>${fmtLong(d)}</p>${h.tip ? `<p class="tip">${esc(h.tip)}</p>` : ''}
 <div class="btns">${b('done', 'Done')}${b('none', 'Not done')}${b('skip', 'Skip (rest day)')}</div>
 <p class="note">${can ? 'Skipped days leave that day’s percentage and never break the streak.' : 'Not editable (future date, or before the habit started).'}</p>
 <label class="f" for="dhn">Note (optional)</label><input id="dhn" maxlength="120" placeholder="e.g. ran 5km" value="${esc(S.notes.get(id) || '')}" ${can ? '' : 'disabled'}>
@@ -373,9 +329,56 @@ function vStats() {
 <h3>This week</h3>${reviewHTML(weekStart(t))}`;
 }
 
+/* ---------- Starter routines (Face / Hair): installed as normal habits tagged with group + tpl ---------- */
+// m = schedule mode; d = weekdays (Mon=1 … Sat=6, Sun=0)
+const ROUTINES = {
+  face: [
+    { k: 'f-am', name: 'Morning cleanse + moisturise', cat: 'Skin', m: 'daily', tip: 'Rinse with lukewarm water or a gentle cleanser, then a light non-greasy moisturiser. One minute.' },
+    { k: 'f-spf', name: 'Sunscreen SPF 50', cat: 'Skin', m: 'daily', tip: 'Last step every morning, even when cloudy. Two finger-lengths for face and neck; reapply every 2–3 hours outdoors. The single best anti-ageing step in Sri Lanka’s sun.' },
+    { k: 'f-pm', name: 'Night cleanse + moisturise', cat: 'Skin', m: 'daily', tip: 'Wash off sunscreen and sweat properly with a gentle cleanser for about 60 seconds, then moisturise.' },
+    { k: 'f-ret', name: 'Retinoid at night', cat: 'Skin', m: 'days', d: [1, 3, 5], tip: 'Pea-size of adapalene 0.1% or a retinol on dry skin, before moisturiser. Start with 2 nights a week for the first month. Skip a night if skin is red or peeling.' },
+    { k: 'f-exf', name: 'Gentle exfoliation', cat: 'Skin', m: 'days', d: [0], tip: 'Once a week at most: a mild BHA/AHA such as salicylic acid. Never on a retinoid night. Skip if irritated.' },
+    { k: 'f-post', name: 'Posture reset (2 min)', cat: 'Posture', m: 'daily', tip: 'Back to a wall: 2×10 chin tucks, then 2×10 wall slides. Forward-head and rounded shoulders make the jaw and neck look softer.' },
+    { k: 'f-teeth', name: 'Brush + floss', cat: 'Teeth', m: 'daily', tip: 'Brush twice, floss once at night. Healthy teeth and gums matter for your smile and lower-face look.' },
+    { k: 'f-water', name: 'Water: about 2.5 L', cat: 'Lifestyle', m: 'daily', tip: 'Spread through the day; more if you sweat or train. Keep a bottle in sight.' },
+    { k: 'f-sleep', name: 'Sleep 7–8 hours', cat: 'Lifestyle', m: 'daily', tip: 'Aim for a consistent bedtime. Short sleep shows up as puffiness, dark circles and dull skin. On a heavy roster week, use Skip rather than guilt.' },
+    { k: 'f-groom', name: 'Grooming tidy-up', cat: 'Grooming', m: 'days', d: [2, 5], tip: 'Five minutes: tidy brows, clean up the beard/neck line, trim ear and nose hair.' },
+    { k: 'f-photo', name: 'Weekly photo + fresh pillowcase', cat: 'Progress', m: 'days', d: [0], tip: 'Same light, same angle, relaxed face. Compare monthly, not daily. A clean pillowcase means fewer breakouts.' }
+  ],
+  hair: [
+    { k: 'h-wash', name: 'Shampoo + rinse well', cat: 'Wash', m: 'days', d: [1, 3, 5, 0], tip: 'Focus on the scalp, massage with fingertips, rinse fully. Pat dry — don’t rub. Oily or sweaty scalp in the humidity? Add a wash day. Dandruff: anti-dandruff shampoo (ketoconazole or zinc) twice a week.' },
+    { k: 'h-cond', name: 'Conditioner (lengths + ends)', cat: 'Wash', m: 'days', d: [1, 5], tip: 'Mid-length to ends, not the scalp. Leave 2 minutes, rinse. Short hair needs only a little.' },
+    { k: 'h-mass', name: 'Scalp massage (4 min)', cat: 'Scalp', m: 'daily', tip: 'Slow circles with your fingertips. Small studies suggest it may slightly thicken hair; it is free and relaxing.' },
+    { k: 'h-oil', name: 'Coconut oil pre-wash', cat: 'Care', m: 'days', d: [0], tip: 'Warm a little coconut oil, work it through, leave 30+ minutes before shampooing. It reduces damage from washing.' },
+    { k: 'h-style', name: 'Quick style (comb + light product)', cat: 'Style', m: 'daily', tip: 'A wide-tooth comb on damp hair, then a small amount of light product. Keep heat tools to a minimum.' },
+    { k: 'h-trim', name: 'Trim check + clean comb and towel', cat: 'Upkeep', m: 'days', d: [6], tip: 'Book a trim every 3–4 weeks to hold the shape. Wash your comb or brush and use a fresh towel.' }
+  ]
+};
+const GUIDE = {
+  face: '<p><b>What actually moves the needle:</b> body-fat level (your face gets leaner as you do), sleep, sun protection, skin care, posture, grooming and a good haircut. Facial exercises and “mewing” have very little evidence, so they are not in this routine.</p><p><b>Go slowly with products:</b> add one new thing at a time and give it two weeks. Retinoids can dry the skin — start gently and never skip sunscreen. Persistent acne or irritation? See a dermatologist.</p><p><b>Flexible by design:</b> some items are only on set weekdays. Use Skip on travel or rest days so your streak isn’t punished.</p>',
+  hair: '<p><b>The basics:</b> a clean scalp, gentle handling and a good cut. In Sri Lanka’s heat and humidity, wash more often if your scalp gets oily or sweaty — add a day rather than stress.</p><p><b>Thinning?</b> Habits can’t reverse genetic hair loss. If you notice a receding hairline or crown thinning, see a doctor early; minoxidil and finasteride are the proven options and earlier is better.</p><p><b>Rhythm:</b> shampoo every second day (Mon/Wed/Fri/Sun), conditioner twice a week, oil on Sunday, trim check on Saturday.</p>'
+};
+async function installRoutine(g) {
+  const have = new Set(S.habits.map(h => h.tpl)), t = today(), add = ROUTINES[g].filter(r => !have.has(r.k));
+  if (!add.length) return toast('Routine already added');
+  const hs = add.map((r, i) => ({ id: uid(), name: r.name, desc: '', cat: r.cat, group: g, tpl: r.k, tip: r.tip, start: t, schedules: [{ from: t, mode: r.m, days: r.d || [], n: 0 }], off: [], order: S.habits.length + i }));
+  await tx('habits', tr => hs.forEach(h => tr.objectStore('habits').put(h)));
+  S.habits.push(...hs); await normOrder(); refresh(); toast(`${hs.length} habits added`);
+}
+// Reset: three separate confirmations, then wipe every store (appearance preferences are kept)
+async function resetAll() {
+  if (!confirm('RESET — step 1 of 3\n\nThis permanently erases ALL habits, check-ins, notes and dopamine history on this device.\n\nTip: export a backup first (Settings → Export JSON).\n\nContinue?')) return;
+  if (!confirm('RESET — step 2 of 3\n\nAre you sure? There is no undo and no cloud copy. Everything will be gone.')) return;
+  if (!confirm('RESET — step 3 of 3 (FINAL)\n\nTap OK to erase everything and start with a clean slate.')) return;
+  const keep = ['theme', 'textsize', 'freeze', 'nudge'].filter(k => S.set[k] !== undefined).map(k => ({ key: k, value: S.set[k] }));
+  await tx(Object.keys(STORES), t => Object.keys(STORES).forEach(n => t.objectStore(n).clear()));
+  await tx('settings', t => { keep.forEach(x => t.objectStore('settings').put(x)); t.objectStore('settings').put({ key: 'dopStart', value: today() }); });
+  await loadAll(); ui.tab = 'dash'; ui.hview = 'today'; ui.sel = today(); closeSheet(); refresh(); toast('Clean slate — everything erased');
+}
+
 /* ---------- Rendering ---------- */
 function render() {
-  const v = { dash: vDash, dop: vDop, hab: vHab, cals: vCals, quest: vQuest }[ui.tab];
+  const v = { dash: vDash, hab: vHab, face: () => vGroup('face'), hair: () => vGroup('hair'), dop: vDop }[ui.tab];
   $('#app').innerHTML = (ui.fatal ? `<div class="banner">${esc(ui.fatal)}</div>` : '') + v();
   document.querySelectorAll('#nav button').forEach(b => b.dataset.t === ui.tab ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current'));
 }
@@ -391,13 +394,6 @@ async function setStatus(hid, d, st) {
   if (!h || !validDate(d) || d > today() || !activeOn(h, d)) return toast('Not editable on that date');
   if (st === 'none') await del('completions', id); else await put('completions', { id, habitId: hid, date: d, kind: st === 'skip' ? 'skip' : 'done' });
   S.done[st === 'done' ? 'add' : 'delete'](id); S.skip[st === 'skip' ? 'add' : 'delete'](id);
-  // Linked quests (sessions type) get an automatic session when the habit is done
-  const ref = 'h:' + id;
-  for (const q of S.quests.filter(x => x.habitId === hid && x.type === 'sessions' && x.status === 'active')) {
-    const e = S.qp.find(x => x.questId === q.id && x.ref === ref);
-    if (st === 'done' && !e) await addEntry({ questId: q.id, date: d, type: 'session', ref, value: null });
-    else if (st !== 'done' && e) { await del('questProgress', e.id); S.qp = S.qp.filter(x => x !== e); }
-  }
 }
 async function change(hid, d, st) {
   const t = today(), before = dayStats(t).pct; await setStatus(hid, d, st);
@@ -413,7 +409,7 @@ async function saveHabit(f) {
   const mode = fd.get('mode'), days = fd.getAll('days').map(Number), n = Math.min(7, Math.max(1, +fd.get('n') || 3));
   if (mode === 'days' && !days.length) return toast('Pick at least one weekday');
   const sch = { mode, days: mode === 'days' ? days : [], n: mode === 'weekly' ? n : 0 };
-  const fields = { name, desc: fd.get('desc').trim(), cat: fd.get('cat').trim() }, id = fd.get('id');
+  const fields = { name, desc: fd.get('desc').trim(), cat: fd.get('cat').trim(), group: fd.get('group') || '' }, id = fd.get('id');
   let h = id && S.habits.find(x => x.id === id);
   if (h) {
     const cur = schedAt(h, today());
@@ -430,23 +426,6 @@ async function saveHabit(f) {
   }
   await put('habits', h); closeSheet(); refresh(); toast('Habit saved');
 }
-async function saveQuest(f) {
-  const fd = new FormData(f), name = fd.get('name').trim(), start = fd.get('start'), target = fd.get('target'), type = fd.get('type');
-  if (!name) return toast('Enter a name'); if (!validDate(start)) return toast('Invalid start date');
-  if (target && (!validDate(target) || target < start)) return toast('Target date must be on/after start');
-  const id = fd.get('id'); let q = id && S.quests.find(x => x.id === id);
-  const old = q && q.milestones || [], labels = fd.get('ms').split('\n').map(x => x.trim()).filter(Boolean);
-  const o = { name, desc: fd.get('desc').trim(), cat: fd.get('cat').trim(), start, target: target || '', type, unit: fd.get('unit').trim(), targetValue: +fd.get('tv') || 0, habitId: fd.get('hid') || '' };
-  if (type === 'milestones') {
-    if (!labels.length) return toast('Add at least one milestone');
-    o.milestones = labels.map(l => { const m = old.find(x => x.label === l); return m || { id: uid(), label: l }; }); // keep ids so progress survives edits
-  } else {
-    o.perWeek = Math.max(1, +fd.get('pw') || 1); o.totalTarget = Math.max(1, +fd.get('tt') || 1); o.milestones = old;
-  }
-  if (q) Object.assign(q, o); else { q = { id: uid(), status: 'active', ...o }; S.quests.push(q); }
-  await put('quests', q); closeSheet(); refresh(); toast('Quest saved');
-}
-const addEntry = async e => { e.id = uid(); await put('questProgress', e); S.qp.push(e); };
 const dl = (name, text) => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' })); a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); };
 async function exportData() {
   const data = {}; for (const n of Object.keys(STORES)) data[n] = await getAll(n);
@@ -461,15 +440,13 @@ function validateImport(o) {
   d.completions = A('completions').map(c => { if (!c.habitId || !validDate(c.date)) bad('Invalid completion'); return { id: c.habitId + '|' + c.date, habitId: c.habitId, date: c.date, kind: c.kind === 'skip' ? 'skip' : 'done' }; });
   d.notes = (o.data.notes || []).map(n => { if (!n.habitId || !validDate(n.date) || typeof n.text !== 'string') bad('Invalid note'); return { id: n.habitId + '|' + n.date, habitId: n.habitId, date: n.date, text: n.text.slice(0, 120) }; });
   d.dopamine = A('dopamine').map(x => { if (!validDate(x.id || x.date)) bad('Invalid dopamine entry'); const k = x.id || x.date; return { id: k, date: k, status: 'fail' }; });
-  d.quests = A('quests').map(q => { if (!q.id || !q.name || !validDate(q.start) || !['milestones', 'sessions'].includes(q.type) || !['active', 'paused', 'completed', 'archived'].includes(q.status) || !Array.isArray(q.milestones || [])) bad('Invalid quest'); q.milestones = q.milestones || []; return q; });
-  d.questProgress = A('questProgress').map(e => { if (!e.id || !e.questId || !validDate(e.date) || !['session', 'milestone'].includes(e.type)) bad('Invalid quest progress'); return e; });
   d.settings = A('settings').map(s => { if (typeof s.key !== 'string') bad('Invalid setting'); return s; });
   return d;
 }
 async function importData(file) {
   try {
     const d = validateImport(JSON.parse(await file.text()));
-    const msg = `Replace ALL current data with this backup?\n${d.habits.length} habits, ${d.completions.length} check-ins, ${d.dopamine.length} dopamine entries, ${d.quests.length} quests.\nThis cannot be undone (export a backup first if unsure).`;
+    const msg = `Replace ALL current data with this backup?\n${d.habits.length} habits, ${d.completions.length} check-ins, ${d.dopamine.length} dopamine entries.\nThis cannot be undone (export a backup first if unsure).`;
     if (!confirm(msg)) return toast('Import cancelled');
     await tx(Object.keys(STORES), t => { for (const n of Object.keys(STORES)) { const s = t.objectStore(n); s.clear(); d[n].forEach(v => s.put(v)); } });
     await loadAll(); await normOrder(); closeSheet(); refresh(); toast('Backup imported');
@@ -481,7 +458,7 @@ async function settingsSheet() {
 <div class="btns"><button class="btn" data-act="export">Export JSON</button><label class="btn alt" style="display:inline-flex;align-items:center">Import JSON<input type="file" accept="application/json,.json" data-act="import" hidden></label></div>
 <h3>Storage</h3><p class="note">Data lives only on this device in IndexedDB (not synced to any cloud). Persistent storage: ${per ? 'granted' : 'not granted'}.</p>
 <h3>Privacy</h3><p class="note">No accounts, analytics or network requests for your data. Nothing leaves your device unless you export a file yourself.</p>
-<h3>About</h3><p class="note">LEVEL//UP v${VER} · schema ${DBV}</p>`);
+<h3>About</h3><p class="note">LEVEL//UP v${VER} · schema ${DBV}</p><h3>Danger zone</h3><p class="note">Erases all habits, check-ins, notes and dopamine history on this device. Theme and text size are kept. You will be asked to confirm 3 times.</p><button class="btn red" data-act="reset">Reset everything</button>`);
 }
 
 const A = {
@@ -493,7 +470,7 @@ const A = {
   dprev: () => { ui.sel = addD(ui.sel, -1); render(); }, dnext: () => { ui.sel = addD(ui.sel, 1); render(); }, dtoday: () => { ui.sel = today(); render(); },
   dday: el => { const d = el.dataset.d; openSheet(() => `<h2>${fmtLong(d)}</h2>` + checklist(d)); },
   tog: async el => { await toggleHabit(el.dataset.h, el.dataset.d); refresh(); },
-  newhab: () => openSheet(() => habitForm(null)),
+  newhab: el => { const g = el.dataset.g || ''; openSheet(() => habitForm(null, g)); },
   edithab: el => { const h = S.habits.find(x => x.id === el.dataset.h); openSheet(() => habitForm(h)); },
   hopen: el => { ui.hab = el.dataset.h; ui.mo.hd = mo0(); openSheet(vHD); },
   hday: el => { ui.dh = { h: el.dataset.h || ui.hab, d: el.dataset.d, from: el.dataset.h ? null : 'hd' }; openSheet(vDH); },
@@ -508,9 +485,8 @@ const A = {
   hdel: async el => {
     const h = S.habits.find(x => x.id === el.dataset.h); if (!h) return;
     if (!confirm(`Delete “${h.name}” and ALL its history permanently?\nPast daily percentages will no longer include it. (Archive instead keeps history.)`)) return;
-    const keys = [...S.done, ...S.skip].filter(k => k.startsWith(h.id + '|')), nk = [...S.notes.keys()].filter(k => k.startsWith(h.id + '|')), lq = S.quests.filter(q => q.habitId === h.id);
-    lq.forEach(q => q.habitId = '');
-    await tx(['habits', 'completions', 'notes', 'quests'], t => { t.objectStore('habits').delete(h.id); keys.forEach(k => t.objectStore('completions').delete(k)); nk.forEach(k => t.objectStore('notes').delete(k)); lq.forEach(q => t.objectStore('quests').put(q)); });
+    const keys = [...S.done, ...S.skip].filter(k => k.startsWith(h.id + '|')), nk = [...S.notes.keys()].filter(k => k.startsWith(h.id + '|'));
+    await tx(['habits', 'completions', 'notes'], t => { t.objectStore('habits').delete(h.id); keys.forEach(k => t.objectStore('completions').delete(k)); nk.forEach(k => t.objectStore('notes').delete(k)); });
     S.habits = S.habits.filter(x => x !== h); keys.forEach(k => { S.done.delete(k); S.skip.delete(k); }); nk.forEach(k => S.notes.delete(k));
     await normOrder(); closeSheet(); refresh(); toast('Habit deleted');
   },
@@ -534,26 +510,9 @@ const A = {
     closeSheet(); refresh(); toast('Saved');
   },
   dopstart: async el => { if (!validDate(el.value) || el.value > today()) return toast('Invalid date'); await setSet('dopStart', el.value); refresh(); toast('Start date saved'); },
-  qnew: () => openSheet(() => questForm(null)),
-  qedit: el => { const q = S.quests.find(x => x.id === el.dataset.q); openSheet(() => questForm(q)); },
-  qopen: el => { ui.quest = el.dataset.q; openSheet(vQD); },
-  qnext: async el => { const q = S.quests.find(x => x.id === el.dataset.q), n = qProg(q).next; if (!n) return; await addEntry({ questId: q.id, date: today(), type: 'milestone', ref: q.milestones.find(m => m.label === n).id, value: null }); refresh(); toast('Milestone complete'); },
-  qsess: async el => { await addEntry({ questId: el.dataset.q, date: today(), type: 'session', ref: null, value: null }); refresh(); toast('Session logged'); },
-  qundo: async el => { const l = qEntries({ id: el.dataset.q }).filter(e => e.type === 'session').sort((a, b) => a.date < b.date ? -1 : 1).pop(); if (!l) return toast('No sessions to undo'); await del('questProgress', l.id); S.qp = S.qp.filter(e => e.id !== l.id); refresh(); },
-  mstone: async el => {
-    const { q, m } = el.dataset, e = S.qp.find(x => x.questId === q && x.type === 'milestone' && x.ref === m);
-    if (e) { await del('questProgress', e.id); S.qp = S.qp.filter(x => x !== e); }
-    else { const v = parseFloat($('#mv-' + m).value); await addEntry({ questId: q, date: today(), type: 'milestone', ref: m, value: isNaN(v) ? null : v }); }
-    refresh();
-  },
-  mval: async el => { const e = S.qp.find(x => x.questId === el.dataset.q && x.type === 'milestone' && x.ref === el.dataset.m), v = parseFloat(el.value); if (!e) return toast('Tick the milestone first'); e.value = isNaN(v) ? null : v; await put('questProgress', e); refresh(); },
-  qstat: async el => { const q = S.quests.find(x => x.id === el.dataset.q); q.status = el.dataset.s; await put('quests', q); refresh(); toast('Quest ' + q.status); },
-  qdel: async el => {
-    const q = S.quests.find(x => x.id === el.dataset.q); if (!confirm(`Delete “${q.name}” and all its progress? This cannot be undone.`)) return;
-    const ids = qEntries(q).map(e => e.id);
-    await tx(['quests', 'questProgress'], t => { t.objectStore('quests').delete(q.id); ids.forEach(i => t.objectStore('questProgress').delete(i)); });
-    S.quests = S.quests.filter(x => x !== q); S.qp = S.qp.filter(e => e.questId !== q.id); closeSheet(); refresh(); toast('Quest deleted');
-  },
+  hview: el => { ui.hview = el.dataset.v; refresh(); },
+  routine: el => installRoutine(el.dataset.g),
+  reset: resetAll,
   settings: settingsSheet, export: exportData,
   import: el => { if (el.files[0]) importData(el.files[0]); el.value = ''; },
 };
@@ -563,7 +522,7 @@ const run = async (el, ev) => {
 };
 document.addEventListener('click', e => { const el = e.target.closest('[data-act]'); if (el && el.tagName !== 'INPUT' && el.tagName !== 'SELECT') run(el, e); });
 document.addEventListener('change', e => { const el = e.target; if (el.dataset && el.dataset.act && (el.tagName === 'INPUT' || el.tagName === 'SELECT')) run(el, e); });
-document.addEventListener('submit', e => { const f = e.target.closest('[data-form]'); if (!f) return; e.preventDefault(); (f.dataset.form === 'habit' ? saveHabit : saveQuest)(f).catch(x => toast('Storage error: ' + x.message)); });
+document.addEventListener('submit', e => { const f = e.target.closest('[data-form]'); if (!f) return; e.preventDefault(); saveHabit(f).catch(x => toast('Storage error: ' + x.message)); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeSheet(); });
 
 (async function init() {
